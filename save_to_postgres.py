@@ -128,8 +128,9 @@ def _get_or_create_service_id(supabase: Client, service_data: Dict[str, Any], ca
             existing_service = response.data[0]
             service_id = existing_service['id']
             
-            # Jeśli nazwa w bazie różni się od tej, którą chcemy (np. ALL CAPS vs Title Case), aktualizujemy ją.
-            if existing_service['name'] != service_data['name']:
+            # Jeśli nazwa w bazie różni się od tej, którą chcemy (np. ALL CAPS vs Title Case), aktualizujemy ją,
+            # ale nie nadpisujemy istniejącej nazwy pustym ciągiem (np. bezimienne EIP z GTFS).
+            if service_data['name'] and existing_service['name'] != service_data['name']:
                 logger.info(f"Aktualizacja nazwy pociągu {service_data['number']}: '{existing_service['name']}' -> '{service_data['name']}'")
                 supabase.table('train_services').update({"name": service_data['name']}).eq('id', service_id).execute()
             

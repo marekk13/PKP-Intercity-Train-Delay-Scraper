@@ -1,50 +1,58 @@
+import csv
 import datetime
+import io
 import json
 import logging
 import os
+import shutil
 import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+import zipfile
 from zoneinfo import ZoneInfo
+
 from dotenv import load_dotenv
-
-from playwright.sync_api import sync_playwright, TimeoutError
-
-try:
-    from playwright_stealth import stealth_sync
-    def apply_stealth(page):
-        stealth_sync(page)
-except ImportError:
-    from playwright_stealth import Stealth
-    def apply_stealth(page):
-        Stealth().apply_stealth_sync(page)
 
 from get_delays import get_delays
 from logger_config import setup_logging
 from save_to_postgres import save_data
 
-import urllib.request
-import urllib.error
+GTFS_URL = "https://mkuran.pl/gtfs/polish_trains.zip"
+GTFS_USER_AGENT = "Mozilla/5.0 (compatible; PKPIntercityDelayPipeline/1.0)"
+
+GTFS_CATEGORY_MAP = {
+    "IC_EIP": "EIP",
+    "IC_EIC": "EIC",
+    "IC_IC": "IC",
+    "IC_TLK": "TLK",
+    "IC_EC": "IC",
+    "IC_MP": "TLK",
+}
+
 
 def create_github_issue(title: str, body: str, logger: logging.Logger):
     """Tworzy issue na GitHubie, używając GITHUB_TOKEN z environment variables."""
     token = os.environ.get("GITHUB_TOKEN")
-    repo = os.environ.get("GITHUB_REPOSITORY")  # np. marekk13/PKP-Intercity-Train-Delay-Scraper
-    
+    repo = os.environ.get("GITHUB_REPOSITORY") or os.environ.get("GITHUB_REPO")
+
     if not token or not repo:
         logger.warning("Brak GITHUB_TOKEN lub GITHUB_REPOSITORY. Pominięto tworzenie Issue na GitHubie.")
         return
-        
+
     url = f"https://api.github.com/repos/{repo}/issues"
     headers = {
         "Authorization": f"token {token}",
         "Accept": "application/vnd.github.v3+json",
-        "User-Agent": "Python-urllib"
+        "User-Agent": "Python-urllib",
     }
     data = json.dumps({
         "title": title,
         "body": body,
-        "labels": ["bug", "scraper-error"]
+        "labels": ["bug", "scraper-error"],
     }).encode("utf-8")
-    
+
     req = urllib.request.Request(url, data=data, headers=headers, method="POST")
     try:
         with urllib.request.urlopen(req) as response:
@@ -54,149 +62,175 @@ def create_github_issue(title: str, body: str, logger: logging.Logger):
     except urllib.error.URLError as e:
         logger.error(f"Nie udało się utworzyć Issue na GitHubie: {e}")
 
-def fetch_page_data(page, url, page_num, logger, max_retries=3):
-    """Pobiera dane z pojedynczej strony z mechanizmem retry."""
-    for attempt in range(1, max_retries + 1):
-        try:
-            logger.info(f"Pobieranie danych ze strony {page_num} (próba {attempt}/{max_retries}): {url}")
-            page.goto(url, timeout=30000)
 
-            table_selector = "table.table"
-            logger.debug(f"Oczekiwanie na selektor: '{table_selector}'")
-            table = page.wait_for_selector(table_selector, timeout=10000)
+def _extract_train_number(trip_short_name: str, plk_train_number: str) -> str:
+    """
+    Wyodrębnia numer pociągu bez drugiej części po ukośniku (np. '3120/1 Karłowicz' -> '3120',
+    '110 Silesia' -> '110'), zgodnie z formatem zapisywanym dotychczas w bazie danych.
+    """
+    short_raw = (trip_short_name or "").strip()
+    if short_raw:
+        first_token = short_raw.split()[0]
+        candidate = first_token.split("/", 1)[0].strip()
+        if candidate.isdigit():
+            return candidate
 
-            rows = table.query_selector_all("tr")[1:]  # Pomijamy nagłówek
+    plk_raw = (plk_train_number or "").strip()
+    if plk_raw:
+        return plk_raw.split("/", 1)[0].strip()
 
-            if not rows:
-                logger.info(f"Tabela na stronie {page_num} jest pusta. Zakończono pobieranie.")
-                return []
+    return ""
 
-            page_data = []
-            for row in rows:
-                cells = row.query_selector_all("td")
-                if not cells:
+
+def parse_gtfs_zip(zip_source, target_date: datetime.date, logger: logging.Logger) -> list:
+    """
+    Parsuje strumieniowo archiwum GTFS (polish_trains.zip) i zwraca listę słowników
+    pociągów PKP Intercity kursujących w dniu target_date.
+    """
+    target_date_compact = target_date.strftime("%Y%m%d")
+    target_date_iso = target_date.strftime("%Y-%m-%d")
+
+    with zipfile.ZipFile(zip_source, "r") as zf:
+        # 1. Aktywne service_id na dany dzień z calendar_dates.txt
+        active_services = set()
+        with zf.open("calendar_dates.txt") as f:
+            reader = csv.DictReader(io.TextIOWrapper(f, encoding="utf-8-sig"))
+            for row in reader:
+                if row.get("date") == target_date_compact and row.get("exception_type") == "1":
+                    active_services.add(row["service_id"])
+
+        logger.info(f"Znaleziono {len(active_services)} aktywnych service_id w GTFS na dzień {target_date_iso}.")
+
+        # 2. Aktywne pociągi PKP IC (bez ZKA *_BUS) z trips.txt
+        active_trips = {}
+        with zf.open("trips.txt") as f:
+            reader = csv.DictReader(io.TextIOWrapper(f, encoding="utf-8-sig"))
+            for row in reader:
+                trip_id = row.get("trip_id", "")
+                route_id = row.get("route_id", "")
+                if not trip_id.startswith("PLK_IC_"):
                     continue
-                left = [" ".join(c.text_content().split()) for c in cells[:5]]
-                right = [" ".join(c.text_content().split()) for c in cells[6:]] if len(cells) > 6 else []
-                page_data.append(left + right)
+                if row.get("service_id") not in active_services:
+                    continue
+                if route_id.endswith("_BUS"):
+                    continue
 
-            return page_data
+                category = GTFS_CATEGORY_MAP.get(route_id)
+                if not category:
+                    continue
 
-        except TimeoutError:
-            logger.error(f"TimeoutError na stronie {page_num} podczas próby {attempt}/{max_retries}.")
-            if attempt == max_retries:
-                logger.error(f"Nie udało się pobrać strony {page_num} po {max_retries} próbach.")
-                raise
-        except Exception as e:
-            logger.error(f"Inny błąd na stronie {page_num} (próba {attempt}): {e}")
-            if attempt == max_retries:
-                raise
+                number = _extract_train_number(
+                    row.get("trip_short_name", ""),
+                    row.get("plk_train_number", ""),
+                )
+                if not number:
+                    continue
 
-
-def get_train_data(target_date: datetime.date, logger: logging.Logger) -> list:
-    """
-    Pobiera dane o frekwencji pociągów ze strony intercity.pl.
-    """
-    logger.info(f"Rozpoczęto pobieranie podstawowych danych o pociągach na dzień: {target_date}")
-    all_trains_data = []
-    page_num = 1
-
-    with sync_playwright() as p:
-        try:
-            try:
-                from playwright_stealth import Stealth
-                Stealth().hook_playwright_context(p)
-            except ImportError:
-                pass
-
-            proxy_host = os.environ.get("PROXY_HOST")
-            proxy_port = os.environ.get("PROXY_PORT")
-            proxy_user = os.environ.get("PROXY_USER")
-            proxy_pass = os.environ.get("PROXY_PASSWORD")
-
-            launch_args = {"headless": True}
-            context_args = {
-                "locale": "pl-PL",
-                "timezone_id": "Europe/Warsaw",
-                "ignore_https_errors": True
-            }
-
-            if proxy_host and proxy_port:
-                proxy_config = {
-                    "server": f"http://{proxy_host}:{proxy_port}",
+                active_trips[trip_id] = {
+                    "number": number,
+                    "category": category,
+                    "name": (row.get("plk_train_name") or "").strip(),
+                    "headsign": (row.get("trip_headsign") or "").strip(),
                 }
-                if proxy_user and proxy_pass:
-                    proxy_config["username"] = proxy_user
-                    proxy_config["password"] = proxy_pass
-                launch_args["proxy"] = proxy_config
-                logger.info(f"Uruchamianie Playwright z proxy: {proxy_host}:{proxy_port}")
 
-            browser = p.chromium.launch(**launch_args)
-            # browser = p.chromium.launch(headless=False)
-            context = browser.new_context(**context_args)
-            page = context.new_page()
-
-            def block_unnecessary_resources(route):
-                if route.request.resource_type in ["image", "font", "media"]:
-                    route.abort()
-                elif any(domain in route.request.url.lower() for domain in ["google-analytics", "googletagmanager", "hotjar", "facebook", "doubleclick", "analytics", "pixel"]):
-                    route.abort()
-                else:
-                    route.continue_()
-
-            page.route("**/*", block_unnecessary_resources)
-            apply_stealth(page)
-        except Exception as e:
-            logger.critical(f"Nie udało się zainicjować przeglądarki Playwright: {e}")
+        logger.info(f"Znaleziono {len(active_trips)} aktywnych kursów PKP IC (kolejowych) na dzień {target_date_iso}.")
+        if not active_trips:
             return []
 
-        while True:
-            url = (
-                f"https://www.intercity.pl/pl/site/dla-pasazera/informacje/frekwencja.html?"
-                f"location=&date={target_date}&category%5Beic_premium%5D=eip"
-                f"&category%5Beic%5D=eic&category%5Bic%5D=ic&category%5Btlk%5D=tlk&page={page_num}"
-            )
-            
-            try:
-                page_data = fetch_page_data(page, url, page_num, logger, max_retries=3)
-            except TimeoutError:
-                logger.critical(f"Krytyczny błąd pobierania danych na stronie {page_num} po 3 próbach.")
-                if page_num not in (13, 14, 15):
-                    create_github_issue(
-                        title=f"Błąd pobierania danych intercity - strona {page_num}",
-                        body=f"Wystąpił TimeoutError podczas pobierania strony {page_num} dla daty {target_date} mimo 3 prób re-try.",
-                        logger=logger
-                    )
+        # 3. Mapa stacji (stop_id -> (stop_name, country)) z stops.txt
+        stops_map = {}
+        with zf.open("stops.txt") as f:
+            reader = csv.DictReader(io.TextIOWrapper(f, encoding="utf-8-sig"))
+            for row in reader:
+                stops_map[row["stop_id"]] = (
+                    (row.get("stop_name") or "").strip(),
+                    (row.get("country") or "").strip().upper(),
+                )
+
+        # 4. Wyznaczenie pierwszego i ostatniego przystanku każdego aktywnego kursu ze stop_times.txt
+        trip_endpoints = {}
+        with zf.open("stop_times.txt") as f:
+            reader = csv.DictReader(io.TextIOWrapper(f, encoding="utf-8-sig"))
+            for row in reader:
+                trip_id = row.get("trip_id")
+                if trip_id not in active_trips:
+                    continue
+                seq = int(row["stop_sequence"])
+                stop_id = row["stop_id"]
+                if trip_id not in trip_endpoints:
+                    trip_endpoints[trip_id] = [seq, stop_id, seq, stop_id]
                 else:
-                    logger.info(f"Pominięto tworzenie Issue na GitHubie dla strony {page_num}.")
-                break
-            except Exception as e:
-                logger.critical(f"Nieoczekiwany błąd na stronie {page_num}: {e}")
-                break
-
-            if not page_data:
-                # Pusta lista oznacza, że tabela była pusta (koniec stron)
-                break
-
-            all_trains_data.extend(page_data)
-            logger.info(f"Pobrano {len(page_data)} pociągów ze strony {page_num}. Łącznie: {len(all_trains_data)}")
-            page_num += 1
-
-        browser.close()
-
-    headers_data = [
-        "domestic", "number", "category", "name", "from", "to",
-        "occupancy", "delay_info", "date"
-    ]
+                    ep = trip_endpoints[trip_id]
+                    if seq < ep[0]:
+                        ep[0] = seq
+                        ep[1] = stop_id
+                    if seq > ep[2]:
+                        ep[2] = seq
+                        ep[3] = stop_id
 
     result_list = []
-    for train_row in all_trains_data:
-        train_dict = dict(zip(headers_data, train_row))
-        train_dict["date"] = target_date.strftime("%Y-%m-%d")
-        result_list.append(train_dict)
+    seen_numbers = set()
 
-    logger.info(f"Pobrano łącznie podstawowe dane dla {len(result_list)} pociągów.")
+    for trip_id, info in active_trips.items():
+        number = info["number"]
+        if number in seen_numbers:
+            continue
+        seen_numbers.add(number)
+
+        ep = trip_endpoints.get(trip_id)
+        if ep:
+            start_name, start_country = stops_map.get(ep[1], ("", ""))
+            end_name, end_country = stops_map.get(ep[3], ("", ""))
+        else:
+            start_name, start_country = "", ""
+            end_name, end_country = info["headsign"], ""
+
+        is_domestic = (start_country == "PL" and end_country == "PL")
+
+        result_list.append({
+            "domestic": "Krajowy" if is_domestic else "Międzyn.",
+            "number": number,
+            "category": info["category"],
+            "name": info["name"],
+            "from": start_name,
+            "to": end_name,
+            "occupancy": None,
+            "date": target_date_iso,
+        })
+
+    logger.info(f"Pobrano łącznie podstawowe dane z GTFS dla {len(result_list)} unikalnych pociągów.")
     return result_list
+
+
+def get_train_data(target_date: datetime.date, logger: logging.Logger, max_retries: int = 3) -> list:
+    """
+    Pobiera archiwum GTFS (polish_trains.zip) i wyciąga listę pociągów PKP Intercity
+    kursujących w dniu target_date.
+    """
+    logger.info(f"Rozpoczęto pobieranie podstawowych danych o pociągach z GTFS na dzień: {target_date}")
+
+    req = urllib.request.Request(GTFS_URL, headers={"User-Agent": GTFS_USER_AGENT})
+
+    for attempt in range(1, max_retries + 1):
+        try:
+            logger.info(f"Pobieranie archiwum GTFS (próba {attempt}/{max_retries}): {GTFS_URL}")
+            with tempfile.TemporaryFile() as tmp_file:
+                with urllib.request.urlopen(req, timeout=60) as resp:
+                    shutil.copyfileobj(resp, tmp_file)
+                tmp_file.seek(0)
+                return parse_gtfs_zip(tmp_file, target_date, logger)
+        except Exception as e:
+            logger.error(f"Błąd podczas pobierania/parsowania GTFS (próba {attempt}/{max_retries}): {e}")
+            if attempt < max_retries:
+                time.sleep(3)
+            else:
+                logger.critical(f"Krytyczny błąd pobierania danych GTFS po {max_retries} próbach.")
+                create_github_issue(
+                    title=f"Błąd pobierania danych GTFS dla {target_date}",
+                    body=f"Nie udało się pobrać lub sparsować {GTFS_URL} dla daty {target_date} po {max_retries} próbach.\n\nBłąd: {e}",
+                    logger=logger,
+                )
+                return []
 
 
 if __name__ == "__main__":
@@ -209,7 +243,7 @@ if __name__ == "__main__":
     logger.info("ROZPOCZĘTO PROCES SCRAPOWANIA")
     logger.info("=" * 50)
 
-    # 2. Pobranie danych podstawowych
+    # 2. Pobranie danych podstawowych z GTFS
     warsaw_timezone = ZoneInfo("Europe/Warsaw")
     now = datetime.datetime.now(warsaw_timezone)
     today = now.date()
