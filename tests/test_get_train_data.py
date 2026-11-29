@@ -25,7 +25,9 @@ def _build_sample_gtfs_zip() -> io.BytesIO:
             "PLK_IC_2026_3,IC_EC,PLK_2,,R4,117 Silesia,Warszawa Wschodnia,EC,41000/1,SILESIA\n"
             "PLK_IC_2026_4,IC_MP,PLK_2,,R5,94,Харків-Пасажирський,MP,22014,\n"
             "PLK_IC_2026_5,IC_IC_BUS,PLK_1,,,6703 ZKA,Kościan,IC,6703,ZKA\n"
-            "PLK_IC_2026_6,IC_TLK,PLK_OFF,,R6,38170/1 Ustronie,Kołobrzeg,TLK,38170/1,USTRONIE\n",
+            "PLK_IC_2026_6,IC_TLK,PLK_OFF,,R6,38170/1 Ustronie,Kołobrzeg,TLK,38170/1,USTRONIE\n"
+            "PLK_IC_2026_7_LEG0,IC_EIC,PLK_1,,R7,44 Berlin-Warszawa-Express,Berlin Hauptbahnhof,EC/EIC,17008/9,BERLIN-WARSZAWA-EXPRESS\n"
+            "PLK_IC_2026_7_LEG1,IC_EIC_BUS,PLK_1,,,44 Berlin-Warszawa-Express,Berlin Hauptbahnhof,EC/EIC,17008/9,BERLIN-WARSZAWA-EXPRESS\n",
         )
         zf.writestr(
             "stops.txt",
@@ -34,7 +36,9 @@ def _build_sample_gtfs_zip() -> io.BytesIO:
             "S_WAW,Warszawa Wschodnia,PL\n"
             "S_PRG,Praha hlavní nádraží,CZ\n"
             "S_CHM,Chełm,PL\n"
-            "S_KHK,Харків-Пасажирський,UA\n",
+            "S_KHK,Харків-Пасажирський,UA\n"
+            "S_FFO,Frankfurt (Oder),DE\n"
+            "S_BER,Berlin Hauptbahnhof,DE\n",
         )
         zf.writestr(
             "stop_times.txt",
@@ -46,7 +50,11 @@ def _build_sample_gtfs_zip() -> io.BytesIO:
             "PLK_IC_2026_3,0,S_PRG,06:00:00,06:00:00\n"
             "PLK_IC_2026_3,1,S_WAW,14:00:00,14:00:00\n"
             "PLK_IC_2026_4,0,S_CHM,18:00:00,18:00:00\n"
-            "PLK_IC_2026_4,1,S_KHK,09:00:00,09:00:00\n",
+            "PLK_IC_2026_4,1,S_KHK,09:00:00,09:00:00\n"
+            "PLK_IC_2026_7_LEG0,0,S_WAW,09:00:00,09:00:00\n"
+            "PLK_IC_2026_7_LEG0,1,S_FFO,14:00:00,14:00:00\n"
+            "PLK_IC_2026_7_LEG1,0,S_FFO,14:15:00,14:15:00\n"
+            "PLK_IC_2026_7_LEG1,1,S_BER,15:30:00,15:30:00\n",
         )
     buf.seek(0)
     return buf
@@ -66,7 +74,7 @@ def test_parse_gtfs_zip_filters_and_maps_correctly():
     result = parse_gtfs_zip(_build_sample_gtfs_zip(), datetime.date(2026, 11, 29), logger)
 
     by_number = {r["number"]: r for r in result}
-    assert set(by_number.keys()) == {"3120", "1302", "117", "94"}
+    assert set(by_number.keys()) == {"3120", "1302", "117", "94", "44"}
 
     assert by_number["3120"] == {
         "domestic": "Krajowy",
@@ -91,3 +99,9 @@ def test_parse_gtfs_zip_filters_and_maps_correctly():
     # IC_MP -> TLK, zagraniczny
     assert by_number["94"]["category"] == "TLK"
     assert by_number["94"]["domestic"] == "Międzyn."
+
+    # Wieloodcinkowy (_LEG0 kolej + _LEG1 ZKA) -> pełna relacja Warszawa -> Berlin
+    assert by_number["44"]["category"] == "EIC"
+    assert by_number["44"]["from"] == "Warszawa Wschodnia"
+    assert by_number["44"]["to"] == "Berlin Hauptbahnhof"
+    assert by_number["44"]["domestic"] == "Międzyn."

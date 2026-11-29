@@ -82,10 +82,21 @@ def _extract_train_number(trip_short_name: str, plk_train_number: str) -> str:
     return ""
 
 
+def _split_trip_leg(trip_id: str) -> tuple[str, int]:
+    """Rozdziela identyfikator wieloodcinkowy (np. 'PLK_IC_2026_123_LEG1' -> ('PLK_IC_2026_123', 1))."""
+    if "_LEG" in trip_id:
+        base_id, leg_str = trip_id.rsplit("_LEG", 1)
+        if leg_str.isdigit():
+            return base_id, int(leg_str)
+    return trip_id, 0
+
+
 def parse_gtfs_zip(zip_source, target_date: datetime.date, logger: logging.Logger) -> list:
     """
     Parsuje strumieniowo archiwum GTFS (polish_trains.zip) i zwraca listę słowników
     pociągów PKP Intercity kursujących w dniu target_date.
+    Dla kursów wieloodcinkowych (_LEG0/_LEG1 z częściowym ZKA) zachowuje kurs tylko jeśli
+    ma odcinek kolejowy, ale stacje początkową/końcową wyznacza po całej złożonej trasie.
     """
     target_date_compact = target_date.strftime("%Y%m%d")
     target_date_iso = target_date.strftime("%Y-%m-%d")
@@ -101,8 +112,9 @@ def parse_gtfs_zip(zip_source, target_date: datetime.date, logger: logging.Logge
 
         logger.info(f"Znaleziono {len(active_services)} aktywnych service_id w GTFS na dzień {target_date_iso}.")
 
-        # 2. Aktywne pociągi PKP IC (bez ZKA *_BUS) z trips.txt
-        active_trips = {}
+        # 2. Aktywne pociągi PKP IC z trips.txt (grupowanie odcinków _LEG0/_LEG1 po bazowym trip_id)
+        active_base_trips = {}
+        all_ic_trip_legs = {}
         with zf.open("trips.txt") as f:
             reader = csv.DictReader(io.TextIOWrapper(f, encoding="utf-8-sig"))
             for row in reader:
@@ -112,6 +124,10 @@ def parse_gtfs_zip(zip_source, target_date: datetime.date, logger: logging.Logge
                     continue
                 if row.get("service_id") not in active_services:
                     continue
+
+                base_id, leg_idx = _split_trip_leg(trip_id)
+                all_ic_trip_legs[trip_id] = (base_id, leg_idx)
+
                 if route_id.endswith("_BUS"):
                     continue
 
@@ -126,15 +142,23 @@ def parse_gtfs_zip(zip_source, target_date: datetime.date, logger: logging.Logge
                 if not number:
                     continue
 
-                active_trips[trip_id] = {
-                    "number": number,
-                    "category": category,
-                    "name": (row.get("plk_train_name") or "").strip(),
-                    "headsign": (row.get("trip_headsign") or "").strip(),
-                }
+                if base_id not in active_base_trips:
+                    active_base_trips[base_id] = {
+                        "number": number,
+                        "category": category,
+                        "name": (row.get("plk_train_name") or "").strip(),
+                        "headsign": (row.get("trip_headsign") or "").strip(),
+                    }
 
-        logger.info(f"Znaleziono {len(active_trips)} aktywnych kursów PKP IC (kolejowych) na dzień {target_date_iso}.")
-        if not active_trips:
+        # Zostawiamy tylko legi (również _BUS) należące do kursów posiadających odcinek kolejowy
+        kept_trip_legs = {
+            tid: (base_id, leg_idx)
+            for tid, (base_id, leg_idx) in all_ic_trip_legs.items()
+            if base_id in active_base_trips
+        }
+
+        logger.info(f"Znaleziono {len(active_base_trips)} aktywnych kursów PKP IC (kolejowych) na dzień {target_date_iso}.")
+        if not active_base_trips:
             return []
 
         # 3. Mapa stacji (stop_id -> (stop_name, country)) z stops.txt
@@ -147,37 +171,39 @@ def parse_gtfs_zip(zip_source, target_date: datetime.date, logger: logging.Logge
                     (row.get("country") or "").strip().upper(),
                 )
 
-        # 4. Wyznaczenie pierwszego i ostatniego przystanku każdego aktywnego kursu ze stop_times.txt
+        # 4. Wyznaczenie pierwszego i ostatniego przystanku po (leg_idx, stop_sequence) ze stop_times.txt
         trip_endpoints = {}
         with zf.open("stop_times.txt") as f:
             reader = csv.DictReader(io.TextIOWrapper(f, encoding="utf-8-sig"))
             for row in reader:
                 trip_id = row.get("trip_id")
-                if trip_id not in active_trips:
+                leg_info = kept_trip_legs.get(trip_id)
+                if leg_info is None:
                     continue
-                seq = int(row["stop_sequence"])
+                base_id, leg_idx = leg_info
+                order_key = (leg_idx, int(row["stop_sequence"]))
                 stop_id = row["stop_id"]
-                if trip_id not in trip_endpoints:
-                    trip_endpoints[trip_id] = [seq, stop_id, seq, stop_id]
+                if base_id not in trip_endpoints:
+                    trip_endpoints[base_id] = [order_key, stop_id, order_key, stop_id]
                 else:
-                    ep = trip_endpoints[trip_id]
-                    if seq < ep[0]:
-                        ep[0] = seq
+                    ep = trip_endpoints[base_id]
+                    if order_key < ep[0]:
+                        ep[0] = order_key
                         ep[1] = stop_id
-                    if seq > ep[2]:
-                        ep[2] = seq
+                    if order_key > ep[2]:
+                        ep[2] = order_key
                         ep[3] = stop_id
 
     result_list = []
     seen_numbers = set()
 
-    for trip_id, info in active_trips.items():
+    for base_id, info in active_base_trips.items():
         number = info["number"]
         if number in seen_numbers:
             continue
         seen_numbers.add(number)
 
-        ep = trip_endpoints.get(trip_id)
+        ep = trip_endpoints.get(base_id)
         if ep:
             start_name, start_country = stops_map.get(ep[1], ("", ""))
             end_name, end_country = stops_map.get(ep[3], ("", ""))
