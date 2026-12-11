@@ -5,6 +5,7 @@ import pytest
 
 from get_delays import (
     NetworkTracker,
+    classify_number_match,
     extract_train_numbers,
     get_delays,
     process_single_train,
@@ -36,11 +37,11 @@ def test_extract_train_numbers_int():
     assert extract_train_numbers(1116) == [1116]
 
 
-def _make_response(url, status=200, method="GET", headers=None, text="[]"):
+def _make_response(url, status=200, method="GET", headers=None, text="[]", resource_type="xhr"):
     return SimpleNamespace(
         url=url,
         status=status,
-        request=SimpleNamespace(method=method),
+        request=SimpleNamespace(method=method, resource_type=resource_type),
         headers=headers or {},
         text=lambda: text,
     )
@@ -89,6 +90,36 @@ def test_network_tracker_handles_200_empty_and_request_failed():
     assert tracker.has_autocomplete_failure() is True
     assert "FAILED" in tracker.format_summary()
     assert "ERR_CONNECTION_RESET" in tracker.format_summary()
+
+
+def test_network_tracker_detects_302_redirect_and_document_target():
+    tracker = NetworkTracker()
+    tracker.on_response(
+        _make_response(
+            "https://portalpasazera.pl/Wyszukiwarka/Index",
+            status=302,
+            headers={"location": "/Blad"},
+            resource_type="document",
+        )
+    )
+    tracker.on_response(
+        _make_response(
+            "https://portalpasazera.pl/Blad",
+            status=200,
+            resource_type="document",
+        )
+    )
+    tracker.on_response(
+        _make_response(
+            "https://portalpasazera.pl/Wyszukiwarka/WyszukajNumerPociagu?wprowadzonyTekst=643",
+            status=302,
+            headers={"location": "/Blad"},
+        )
+    )
+    assert tracker.has_autocomplete_failure() is True
+    summary = tracker.format_summary()
+    assert "loc=/Blad" in summary
+    assert "GET /Blad -> 200" in summary
 
 
 def test_process_single_train_retries_autocomplete_error_but_not_invalid_train_number():
@@ -169,3 +200,18 @@ def test_get_delays_circuit_breaker_resets_on_success_and_na_but_not_timeout():
         [{"station": "X"}],
     ]
     browser.close.assert_called_once()
+
+
+def test_classify_number_match_rejects_adjacent_international_trains():
+    # IC 106 (Wiedeń -> Warszawa) nie może dopasować się do IC 107 (Warszawa -> Wiedeń)
+    assert classify_number_match([41012, 41013, 106], [107]) is None
+    assert classify_number_match([14012, 14013, 107], [106]) is None
+    assert classify_number_match([17008, 17009, 44], [45]) is None
+    assert classify_number_match([601], [602]) is None
+
+
+def test_classify_number_match_exact_and_domestic_approx():
+    assert classify_number_match([14012, 14013, 107], [107]) == "exact"
+    assert classify_number_match([3120, 3121], [3120]) == "exact"
+    assert classify_number_match([3120], [3121]) == "approx"
+    assert classify_number_match([3120], [3125]) is None

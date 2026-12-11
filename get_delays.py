@@ -181,6 +181,25 @@ def extract_train_numbers(number_str: str) -> list:
     return [int(n) for n in re.findall(r'\d+', str(number_str))]
 
 
+def classify_number_match(row_numbers: list[int], target_numbers: list[int]) -> str | None:
+    """
+    Klasyfikuje dopasowanie numerów pociągu z wiersza wyników Portalu Pasażera do szukanego numeru.
+    - 'exact': dokładne dopasowanie (r_num == t_num) — zawsze ma pierwszeństwo.
+    - 'approx': tolerancja +-1 dozwolona wyłącznie dla numerów >= 1000 (krajowe łamane np. 3120/1).
+      Dla numerów < 1000 (pary międzynarodowe i krótkie relacje typu 106/107, 44/45, 601/602)
+      sąsiedni numer oznacza przeciwny kierunek, więc wymagane jest dokładne dopasowanie.
+    """
+    if any(r_num == t_num for r_num in row_numbers for t_num in target_numbers):
+        return "exact"
+    if any(
+        r_num >= 1000 and t_num >= 1000 and abs(r_num - t_num) <= 1
+        for r_num in row_numbers
+        for t_num in target_numbers
+    ):
+        return "approx"
+    return None
+
+
 def get_train_details(page: Page, train_number: str, logger: logging.Logger, target_date: str = None, network_tracker: NetworkTracker = None):
     """Pobiera szczegółowe dane o trasie pociągu."""
     if target_date:
@@ -242,6 +261,7 @@ def get_train_details(page: Page, train_number: str, logger: logging.Logger, tar
         logger.debug(f"Znaleziono {row_count} wierszy do sprawdzenia.")
 
         target_row = None
+        fallback_row = None
         for i in range(row_count):
             row = page.locator("div.catalog-table__row").nth(i)
 
@@ -271,18 +291,20 @@ def get_train_details(page: Page, train_number: str, logger: logging.Logger, tar
                         logger.warning(f"W wierszu znaleziono nieprawidłowy format numeru pociągu: {found_numbers_str}")
                         continue
 
-                    is_number_match = any(
-                        abs(r_num - t_num) <= 1
-                        for r_num in row_numbers
-                        for t_num in target_numbers
-                    )
-                    if is_number_match:
-                        logger.debug(f"Znaleziono pasujący pociąg IC w wierszu nr {i + 1}.")
+                    match_kind = classify_number_match(row_numbers, target_numbers)
+                    if match_kind == "exact":
+                        logger.debug(f"Znaleziono dokładne dopasowanie pociągu IC w wierszu nr {i + 1}.")
                         target_row = row
                         break
+                    elif match_kind == "approx" and fallback_row is None:
+                        logger.debug(f"Znaleziono przybliżone dopasowanie pociągu IC w wierszu nr {i + 1} (fallback).")
+                        fallback_row = row
                 except (ValueError, TypeError):
                     logger.warning(f"W wierszu znaleziono nieprawidłowy format numeru pociągu: {found_numbers_str}")
                     continue
+
+        if target_row is None:
+            target_row = fallback_row
 
     except Exception as e:
         logger.error(f"Wystąpił nieoczekiwany błąd podczas analizowania wierszy tabeli: {e}", exc_info=True)
