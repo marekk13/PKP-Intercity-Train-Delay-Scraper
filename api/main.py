@@ -1,5 +1,6 @@
-from datetime import date, datetime, timedelta
-from typing import List, Optional
+from contextlib import asynccontextmanager
+from datetime import date, datetime, timedelta, timezone
+from typing import Any, Dict, List, Optional
 from pydantic import BaseModel
 from fastapi import FastAPI, HTTPException, Query, Depends, Request
 from supabase import create_client, Client
@@ -9,11 +10,19 @@ import logging
 from dotenv import load_dotenv
 from fastapi.middleware.cors import CORSMiddleware
 from slowapi import Limiter, _rate_limit_exceeded_handler
-from slowapi.util import get_remote_address
 from slowapi.errors import RateLimitExceeded
 from fastapi_cache import FastAPICache
 from fastapi_cache.backends.inmemory import InMemoryBackend
 from fastapi_cache.decorator import cache
+
+from api.metrics import (
+    MetricsCollector,
+    extract_domain_keys,
+    extract_route_label,
+    get_client_ip,
+    get_client_type,
+)
+
 # ── Logging setup ──────────────────────────────────────────────────────────────
 logging.basicConfig(
     level=logging.INFO,
@@ -24,12 +33,55 @@ logger = logging.getLogger("train_api")
 
 load_dotenv()
 
-# ── Startup timestamp (do mierzenia czasu od cold-startu) ─────────────────────
+# ── Startup timestamp & shared state ───────────────────────────────────────────
 _startup_time: float = time.time()
+_startup_dt: datetime = datetime.now(timezone.utc)
 _first_request_time: Optional[float] = None
 _requests_since_startup: int = 0
+_cold_start_recorded: bool = False
+_supabase_client: Optional[Client] = None
 
-app = FastAPI(title="Train Delays API")
+metrics_collector = MetricsCollector()
+
+
+def get_db() -> Client:
+    global _supabase_client
+    if _supabase_client is not None:
+        return _supabase_client
+
+    url: str = os.environ.get("SUPABASE_URL")
+    key: str = os.environ.get("SUPABASE_SERVICE_KEY")
+    if not url or not key:
+        raise HTTPException(status_code=500, detail="Database credentials not configured.")
+    _supabase_client = create_client(url, key)
+    return _supabase_client
+
+
+def _send_metrics_to_supabase(payload: Dict[str, Any]) -> None:
+    get_db().rpc("record_api_metrics_batch", {"p_payload": payload}).execute()
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    global _startup_time, _startup_dt, _first_request_time, _requests_since_startup, _cold_start_recorded
+    _startup_time = time.time()
+    _startup_dt = datetime.now(timezone.utc)
+    _first_request_time = None
+    _requests_since_startup = 0
+    _cold_start_recorded = False
+
+    FastAPICache.init(InMemoryBackend(), prefix="fastapi-cache")
+    if metrics_collector.sender is None:
+        metrics_collector.sender = _send_metrics_to_supabase
+    metrics_collector.start()
+    logger.info("=== API SERVER STARTED (cold start) at %s ===", _startup_dt.isoformat())
+    try:
+        yield
+    finally:
+        await metrics_collector.stop()
+
+
+app = FastAPI(title="Train Delays API", lifespan=lifespan)
 
 origins = [
     "http://localhost:3000",
@@ -39,12 +91,14 @@ origins = [
     "https://spoznienia.me",
 ]
 
+
 def custom_key_func(request: Request) -> str:
-    ip = get_remote_address(request)
+    ip = get_client_ip(request)
     # Rozdzielamy buckety na podstawie nagłówka by skrypty nie blokowały przeglądarki na tym samym IP
-    if request.headers.get("x-custom-client") == "spoznienia-frontend":
+    if get_client_type(request) == "frontend":
         return f"front:{ip}"
     return f"pub:{ip}"
+
 
 limiter = Limiter(key_func=custom_key_func)
 app.state.limiter = limiter
@@ -59,17 +113,9 @@ app.add_middleware(
 )
 
 
-@app.on_event("startup")
-async def on_startup():
-    global _startup_time
-    _startup_time = time.time()
-    FastAPICache.init(InMemoryBackend(), prefix="fastapi-cache")
-    logger.info("=== API SERVER STARTED (cold start) at %s ===", datetime.utcnow().isoformat())
-
-
 @app.middleware("http")
 async def log_requests(request: Request, call_next):
-    global _first_request_time, _requests_since_startup
+    global _first_request_time, _requests_since_startup, _cold_start_recorded
 
     now = time.time()
     uptime_s = now - _startup_time
@@ -83,29 +129,56 @@ async def log_requests(request: Request, call_next):
             req_no, uptime_s, request.method, request.url.path
         )
     else:
-        idle_s = now - _first_request_time
         logger.info(
             "[REQ#%d] %s %s | uptime=%.1fs | req_since_start=%d",
             req_no, request.method, request.url.path, uptime_s, req_no
         )
 
     t0 = time.time()
-    response = await call_next(request)
-    elapsed_ms = (time.time() - t0) * 1000
+    status_code = 500
+    response = None
+    try:
+        response = await call_next(request)
+        status_code = response.status_code
+        return response
+    finally:
+        elapsed_ms = (time.time() - t0) * 1000
+        logger.info(
+            "[REQ#%d] -> %d | %.0fms",
+            req_no, status_code, elapsed_ms
+        )
 
-    logger.info(
-        "[REQ#%d] -> %d | %.0fms",
-        req_no, response.status_code, elapsed_ms
-    )
-    return response
+        try:
+            route = extract_route_label(request)
+            client_type = get_client_type(request)
+            client_ip = get_client_ip(request)
 
+            content_length: Optional[int] = None
+            if response is not None:
+                raw_len = response.headers.get("content-length")
+                if raw_len and raw_len.isdigit():
+                    content_length = int(raw_len)
 
-def get_db() -> Client:
-    url: str = os.environ.get("SUPABASE_URL")
-    key: str = os.environ.get("SUPABASE_SERVICE_KEY")
-    if not url or not key:
-        raise HTTPException(status_code=500, detail="Database credentials not configured.")
-    return create_client(url, key)
+            if not _cold_start_recorded and request.method.upper() not in ("OPTIONS", "HEAD"):
+                _cold_start_recorded = True
+                metrics_collector.record_cold_start(
+                    started_at=_startup_dt,
+                    first_request_delay_s=uptime_s,
+                    first_route=route,
+                )
+
+            domain_keys = extract_domain_keys(route, request, status_code, content_length)
+            metrics_collector.record_request(
+                method=request.method,
+                route=route,
+                client_type=client_type,
+                client_ip=client_ip,
+                status_code=status_code,
+                latency_ms=elapsed_ms,
+                domain_keys=domain_keys,
+            )
+        except Exception as exc:
+            logger.warning("Error recording request metrics: %s", exc)
 
 
 class TrainSummary(BaseModel):
